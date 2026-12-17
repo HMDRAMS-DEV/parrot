@@ -22,17 +22,33 @@ final class Recorder {
     func stop() -> [Float] {
         session?.stop()
         session = nil
-        return samples.take()
+        return samples.finish()
     }
 
-    private final class Samples: Sendable {
+    func snapshot() -> [Float] { samples.snapshot() }
+
+    final class Samples: Sendable {
         private let buffer = Mutex<[Float]>([])
+        @MainActor private var prefix: [Float] = []
 
         func append(_ chunk: [Float]) {
             buffer.withLock { $0.append(contentsOf: chunk) }
         }
 
-        func take() -> [Float] {
+        // Only swap the tail under the lock. Joining it to earlier audio (including any
+        // copy-on-write from an in-flight preview) must stay off the audio callback.
+        @MainActor func snapshot() -> [Float] {
+            let tail = take()
+            if prefix.isEmpty { prefix = tail } else { prefix.append(contentsOf: tail) }
+            return prefix
+        }
+
+        @MainActor func finish() -> [Float] {
+            defer { prefix = [] }
+            return snapshot()
+        }
+
+        private func take() -> [Float] {
             buffer.withLock { taken in
                 defer { taken = [] }
                 return taken

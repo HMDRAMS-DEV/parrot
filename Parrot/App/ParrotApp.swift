@@ -50,6 +50,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         MainActor.assumeIsolated { MeetingNotifications.shared.start() }
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        History.flush()
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         _ = Updater.shared
     }

@@ -10,7 +10,7 @@ packages:
     from: "2.10.0"
   FluidAudio:
     url: https://github.com/FluidInference/FluidAudio
-    from: "0.17.5"
+    from: "0.18.7"
   MLXSwiftLM:
     url: https://github.com/ml-explore/mlx-swift-lm
     from: "3.32.3"
@@ -44,8 +44,8 @@ targets:
       path: Parrot/Info.plist
       properties:
         CFBundleDisplayName: Parrot
-        CFBundleShortVersionString: "0.1.8"
-        CFBundleVersion: "9"
+        CFBundleShortVersionString: "0.1.9"
+        CFBundleVersion: "10"
         SUFeedURL: https://parrot.ramihmd.com/appcast.xml
         SUPublicEDKey: qOxwZqP7ofp2K4TUTCMqAA5P8EF/sbNrcEubiWKNHTE=
         SUEnableAutomaticChecks: true

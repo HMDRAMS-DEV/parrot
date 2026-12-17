@@ -51,6 +51,14 @@ Add `TEST_RUNNER_PARROT_ENGINES=parakeetV2,phonon2` to score only some models. T
 
 Parrot keeps recordings for the latest 300 dictations, in `~/Library/Application Support/Parrot/Clips`.
 
+**Dictation latency.** For longer Option recordings Parrot starts transcribing after 16 seconds and reuses completed windows when you stop. S1-mini checks runs of transcript tokens together. To compare these paths against a single transcription and ordinary greedy cleanup, use at least 30 seconds of local eval clips with Parakeet Ultra and S1-mini already downloaded.
+
+```sh
+TEST_RUNNER_PARROT_DICTATION_CHECK=1 xcodebuild -project Parrot.xcodeproj -scheme Parrot -destination 'platform=macOS' test -only-testing:ParrotTests/DictationCheck
+```
+
+The test checks both transcripts for equality and prints the time spent after simulated stop. It excludes microphone startup, work done while recording, history saves, and paste.
+
 ## Permissions
 
 - **Microphone**, asked for the first time you dictate.

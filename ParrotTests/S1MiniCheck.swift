@@ -21,9 +21,39 @@ struct S1MiniCheck {
         for text in examples {
             let start = ContinuousClock.now
             let raw = try await cleaner.clean(text, vocabulary: [])
+            let elapsed = ContinuousClock.now - start
+            let reference = try await cleaner.clean(text, usingDraft: false)
+            #expect(raw == reference, "Speculative output differs for: \(text)")
             let kept = cleaner.isFaithful(raw, to: text) ? "kept" : "rejected"
-            print("S1-mini \(ContinuousClock.now - start), \(kept): \(text) -> \(raw)")
+            print("S1-mini \(elapsed), \(kept): \(text) -> \(raw)")
         }
         #expect(await Cleanup.guarded(examples[0], with: cleaner, vocabulary: []) == "I think the answer is 43.")
+    }
+}
+
+struct S1MiniAcceptedPrefixTests {
+    @Test func emptyDraftAcceptsNothing() {
+        let tokens: [Int] = []
+        #expect(S1MiniCleaner.acceptedPrefix(draft: tokens[0..<0], predictions: [9], stop: []) == 0)
+    }
+
+    @Test func comparesUsingArraySliceIndices() {
+        let tokens = [80, 81, 82, 83]
+        #expect(S1MiniCleaner.acceptedPrefix(draft: tokens[2...], predictions: [82, 83, 7], stop: []) == 2)
+    }
+
+    @Test func matchedDraftExcludesBonusPrediction() {
+        let tokens = [4, 5]
+        #expect(S1MiniCleaner.acceptedPrefix(draft: tokens[...], predictions: [4, 5, 6], stop: []) == 2)
+    }
+
+    @Test func stopsBeforeFirstMismatch() {
+        let tokens = [4, 5, 6]
+        #expect(S1MiniCleaner.acceptedPrefix(draft: tokens[...], predictions: [4, 9, 6], stop: []) == 1)
+    }
+
+    @Test func stopsBeforeEosEvenWhenDraftMatches() {
+        let tokens = [4, 5, 6]
+        #expect(S1MiniCleaner.acceptedPrefix(draft: tokens[...], predictions: [4, 5, 6], stop: [6]) == 2)
     }
 }

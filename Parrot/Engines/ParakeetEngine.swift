@@ -28,11 +28,17 @@ actor ParakeetEngine: TranscriptionEngine {
     }
 
     func transcribe(_ samples: [Float]) async throws -> String {
+        try await transcribe(samples, reuse: nil)
+    }
+
+    /// Previews only populate exact audio windows. The final pass always gets a fresh
+    /// decoder, merges the full recording and applies the current vocabulary.
+    func transcribe(_ samples: [Float], reuse: BatchWindowReuseContext?, preview: Bool = false) async throws -> String {
         try await prepare()
         guard let manager else { return "" }
         var state = TdtDecoderState.make(decoderLayers: await manager.decoderLayerCount)
-        let result = try await manager.transcribe(samples, decoderState: &state)
-        guard let boosting else { return result.text }
+        let result = try await manager.transcribe(samples, decoderState: &state, reuse: reuse)
+        guard !preview, let boosting else { return result.text }
         // A small CTC model (110M) listens for the terms in the same audio and swaps in a term
         // where the transcript has a near miss with good acoustic evidence.
         return await boosting.rescore(text: result.text, tokenTimings: result.tokenTimings ?? [], audioSamples: samples)?.text ?? result.text

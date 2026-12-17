@@ -2,31 +2,59 @@ import AppKit
 import ApplicationServices
 import AVFoundation
 
-/// Puts text into whatever field has focus: copies it, presses Command-V, then puts back what was
-/// on the clipboard before.
+/// Puts text into whatever field has focus, then restores the prior clipboard after the target has
+/// had time to read it.
 @MainActor
-enum Paster {
-    /// Returns false when it could only copy, because Parrot lacks Accessibility access.
-    static func paste(_ text: String) async -> Bool {
-        let board = NSPasteboard.general
-        let saved = snapshot(board)
+final class Paster {
+    private static let shared = Paster(board: .general)
+    private let board: NSPasteboard
+    private var pending: (changeCount: Int, items: [NSPasteboardItem])?
+    private var restore: Task<Void, Never>?
 
+    init(board: NSPasteboard) {
+        self.board = board
+    }
+
+    /// Returns false when it could only copy, because Parrot lacks Accessibility access.
+    static func paste(_ text: String) -> Bool {
+        shared.paste(text, accessibility: Permissions.accessibility, sendPaste: pressCommandV)
+    }
+
+    func paste(_ text: String, accessibility: Bool, sendPaste: () -> Void) -> Bool {
+        restore?.cancel()
+        // A second dictation can arrive before the first restoration. Keep the original
+        // clipboard unless someone else copied something in between.
+        let saved: [NSPasteboardItem]
+        if !accessibility {
+            saved = []
+        } else if let pending, pending.changeCount == board.changeCount {
+            saved = pending.items
+        } else {
+            saved = Self.snapshot(board)
+        }
+        pending = nil
         board.clearContents()
         board.setString(text, forType: .string)
         // Clipboard managers skip items marked transient, so dictation doesn't flood their history.
         board.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
-        let ours = board.changeCount
+        guard accessibility else { return false }
+        pending = (board.changeCount, saved)
+        sendPaste()
 
-        guard Permissions.accessibility else { return false }
-        pressCommandV()
-
-        // Give the target app time to read the clipboard before restoring it.
-        try? await Task.sleep(for: .milliseconds(500))
-        if board.changeCount == ours, !saved.isEmpty {
-            board.clearContents()
-            board.writeObjects(saved)
+        // Give the target time to read the board without blocking the next Option tap.
+        restore = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+            guard !Task.isCancelled else { return }
+            self?.restoreIfUnchanged()
         }
         return true
+    }
+
+    func restoreIfUnchanged() {
+        defer { pending = nil }
+        guard let pending, board.changeCount == pending.changeCount, !pending.items.isEmpty else { return }
+        board.clearContents()
+        board.writeObjects(pending.items)
     }
 
     private static func pressCommandV() {

@@ -1,4 +1,5 @@
 import AppKit
+import FluidAudio
 import Observation
 
 /// Runs dictation: Option tap starts recording, the next tap stops it, transcribes with the
@@ -66,9 +67,9 @@ final class ParrotStore {
     private(set) var notice: String?
     private(set) var accessibility = Permissions.accessibility
 
-    let history = History()
+    @ObservationIgnored private(set) lazy var history = History()
     let vocabulary = Vocabulary()
-    let calls = Calls()
+    @ObservationIgnored private(set) lazy var calls = Calls()
     let meetings = Meetings()
     private(set) var callState = CallState.off
     /// Utterances from the current call still waiting to be transcribed.
@@ -79,7 +80,9 @@ final class ParrotStore {
     private(set) var callToShow: Call.ID?
     /// Calls whose summary is being written.
     private(set) var summarizing: Set<UUID> = []
-    private(set) var inputs: [AudioInput] = AudioInputs.all()
+    private var cachedInputs: [AudioInput]?
+    // An immediate Option tap or meeting action still resolves the selected mic during discovery.
+    var inputs: [AudioInput] { cachedInputs ?? AudioInputs.all() }
     private(set) var handsFree = HandsFree.off
 
     /// The microphone for both modes. nil is the system default.
@@ -125,12 +128,14 @@ final class ParrotStore {
 
     var engineID: EngineID {
         didSet {
+            if engineID != oldValue { endPreview() }
             UserDefaults.standard.set(engineID.rawValue, forKey: Keys.engine)
             warm(engineID)
         }
     }
 
     @ObservationIgnored private let recorder = Recorder()
+    @ObservationIgnored private var preview: (reuse: BatchWindowReuseContext, task: Task<Void, Never>)?
     @ObservationIgnored private var engines: [EngineID: any TranscriptionEngine] = [:]
     @ObservationIgnored private var loads: [EngineID: Task<any TranscriptionEngine, any Error>] = [:]
     @ObservationIgnored private lazy var monitor = OptionTapMonitor { [weak self] in self?.toggle() }
@@ -164,6 +169,28 @@ final class ParrotStore {
         wakeWord = UserDefaults.standard.string(forKey: Keys.wakeWord) ?? WakeWord.standard
         cleanupOn = UserDefaults.standard.object(forKey: Keys.cleanup) as? Bool ?? true
         cleanerID = UserDefaults.standard.string(forKey: Keys.cleaner).flatMap(CleanerID.init) ?? .default
+
+        // Overlap Core ML and Core Audio setup with SwiftUI launch. start() consumes the
+        // same load when the menu appears, including any error or download in progress.
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
+        _ = loadTask(for: engineID)
+        warmCleaner()
+        Task.detached(priority: .userInitiated) { [weak self] in
+            AudioInputs.onChange { [weak self] in
+                guard let self else { return }
+                self.cachedInputs = AudioInputs.all()
+                self.updateListener()
+            }
+            let devices = AudioInputs.all()
+            await self?.finishDiscovery(devices)
+        }
+    }
+
+    private func finishDiscovery(_ devices: [AudioInput]) {
+        // A device change or a microphone failure may have already supplied a newer list.
+        guard cachedInputs == nil else { return }
+        cachedInputs = devices
+        updateListener()
     }
 
     /// The chosen microphone, if it's plugged in.
@@ -178,14 +205,8 @@ final class ParrotStore {
         started = true
         monitor.start()
         warm(engineID)
-        warmCleaner()
-        AudioInputs.onChange { [weak self] in
-            guard let self else { return }
-            inputs = AudioInputs.all()
-            updateListener()
-        }
         watchScreen()
-        updateListener()
+        if cachedInputs != nil { updateListener() }
         meetings.onTakeNotes = { [weak self] in self?.takeNotes($0) }
         meetings.start()
         if !Permissions.accessibility { Permissions.promptForAccessibility() }
@@ -213,7 +234,9 @@ final class ParrotStore {
     /// Stops without transcribing.
     func cancel() {
         switch phase {
-        case .recording: _ = recorder.stop()
+        case .recording:
+            endPreview()
+            _ = recorder.stop()
         case .awaitingWords: awaitingTimeout?.cancel()
         case .hearing: cancelledStart = early?.start
         default: return
@@ -246,14 +269,47 @@ final class ParrotStore {
             }
             phase = .recording(since: .now)
             Sound.start.play()
+            beginPreview()
         } catch {
             notice = error.localizedDescription
         }
     }
 
+    /// FluidAudio decodes clips longer than 15 seconds in overlapping windows. Cache
+    /// finished windows while the user is talking. Bound work to the first three minutes.
+    private func beginPreview() {
+        guard callState == .off, let engine = engines[engineID] as? ParakeetEngine else { return }
+        let reuse = BatchWindowReuseContext(maximumEntries: 32)
+        let start = ContinuousClock.now
+        let task = Task(priority: .utility) { [weak self] in
+            for second in stride(from: 16, through: 180, by: 12) {
+                do {
+                    try await Task.sleep(until: start + .seconds(second), clock: .continuous)
+                    guard !Task.isCancelled, let self, case .recording = self.phase else { return }
+                    guard ContinuousClock.now - start < .seconds(180) else { return }
+                    let audio = self.recorder.snapshot()
+                    guard audio.count > Int(15 * Recorder.sampleRate) else { continue }
+                    _ = try await engine.transcribe(audio, reuse: reuse, preview: true)
+                } catch {
+                    // Cancellation or a failed preview never prevents the full final pass.
+                    return
+                }
+            }
+        }
+        preview = (reuse, task)
+    }
+
+    @discardableResult
+    private func endPreview() -> BatchWindowReuseContext? {
+        defer { preview = nil }
+        preview?.task.cancel()
+        return preview?.reuse
+    }
+
     private func finishRecording() async {
         guard case .recording(let since) = phase else { return }
         let samples = recorder.stop()
+        let reuse = endPreview()
         Sound.stop.play()
         let audio = Double(samples.count) / Recorder.sampleRate
         // Shorter than this is a double tap, not speech.
@@ -267,8 +323,14 @@ final class ParrotStore {
         let id = engineID
         let clock = ContinuousClock.now
         do {
-            let text = try await engine(id).transcribe(samples).trimmingCharacters(in: .whitespacesAndNewlines)
-            await deliver(text, samples: samples, since: since, engine: id, startedWork: clock)
+            let selected = try await engine(id)
+            let text: String
+            if let reuse, let parakeet = selected as? ParakeetEngine {
+                text = try await parakeet.transcribe(samples, reuse: reuse)
+            } else {
+                text = try await selected.transcribe(samples)
+            }
+            await deliver(text.trimmingCharacters(in: .whitespacesAndNewlines), samples: samples, since: since, engine: id, startedWork: clock)
         } catch {
             notice = "\(id.name) failed: \(error.localizedDescription)"
         }
@@ -282,8 +344,8 @@ final class ParrotStore {
         let text = await polish(heard)
         let latency = (ContinuousClock.now - startedWork) / .seconds(1)
         let audio = Double(samples.count) / Recorder.sampleRate
+        notice = Paster.paste(text) ? nil : "Copied. Give Parrot Accessibility access to paste for you."
         history.add(Dictation(date: since, text: text, engine: id.rawValue, audio: audio, latency: latency, raw: text == heard ? nil : heard), samples: samples)
-        notice = await Paster.paste(text) ? nil : "Copied. Give Parrot Accessibility access to paste for you."
     }
 
     /// Custom vocabulary, then cleanup if it's on. S1-mini takes no spelling hints, so the
@@ -305,15 +367,18 @@ final class ParrotStore {
 
     /// Loads S1-mini in the background once cleanup with it is chosen.
     private func warmCleaner() {
-        guard started, cleanupOn, cleanerID == .s1Mini, cleanerState != .loading, cleanerState != .ready else { return }
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil, cleanupOn, cleanerID == .s1Mini, cleanerState != .loading, cleanerState != .ready else { return }
         cleanerState = .loading
+        let load = Task.detached(priority: .utility) { [s1Mini, weak self] in
+            _ = try await s1Mini.load { [weak self] fraction in
+                Task { @MainActor [weak self] in
+                    if self?.cleanerState == .loading { self?.cleanerProgress = fraction }
+                }
+            }
+        }
         Task {
             do {
-                _ = try await s1Mini.load { fraction in
-                    Task { @MainActor in
-                        if self.cleanerState == .loading { self.cleanerProgress = fraction }
-                    }
-                }
+                try await load.value
                 cleanerState = .ready
             } catch {
                 cleanerState = .failed(error.localizedDescription)
@@ -376,7 +441,7 @@ final class ParrotStore {
         } onFailure: { [weak self] message in
             guard let self else { return }
             listener.stop()
-            inputs = AudioInputs.all()
+            cachedInputs = AudioInputs.all()
             if input.uid == inputUID, inputs.contains(input) {
                 handsFree = .failed(message)
             } else {
@@ -442,15 +507,23 @@ final class ParrotStore {
     /// Transcribes only the first couple of seconds, which is enough to hear the wake word. Most
     /// utterances aren't meant for Parrot, so this keeps the work small.
     private func checkForWakeWord(_ utterance: WakeListener.Utterance) async {
+        let id = engineID
+        let clock = ContinuousClock.now
         let head = Array(utterance.samples.prefix(Int(2.5 * Recorder.sampleRate)))
-        guard let text = try? await engine(engineID).transcribe(head) else { return }
+        guard let text = try? await engine(id).transcribe(head) else { return }
         let match = WakeWord.match(text, word: wakeWord)
         if head.count == utterance.samples.count { WakeLog.add(text, triggered: match != nil) }
         guard let rest = match, phase == .idle else { return }
-        if rest.isEmpty && head.count == utterance.samples.count {
+        if head.count != utterance.samples.count || engineID != id {
+            await transcribeHandsFree(utterance, heardStart: rest)
+        } else if rest.isEmpty {
             awaitWords(playSound: true)
         } else {
-            await transcribeHandsFree(utterance, heardStart: rest)
+            // The wake check already transcribed the entire utterance.
+            phase = .transcribing
+            defer { phase = .idle }
+            Sound.stop.play()
+            await deliver(rest, samples: utterance.samples, since: utterance.startedAt, engine: id, startedWork: clock)
         }
     }
 
@@ -550,6 +623,7 @@ final class ParrotStore {
             failed(meeting, error.localizedDescription)
             return
         }
+        endPreview()
         calls.save(call)
         callState = .recording(since: call.started)
         notice = nil
@@ -582,7 +656,7 @@ final class ParrotStore {
     /// and any call after 15 quiet minutes, so a forgotten recording ends.
     nonisolated static func callIsOver(scheduledEnd: Date?, lastHeard: Date, now: Date) -> Bool {
         let quiet = now.timeIntervalSince(lastHeard)
-        if let scheduledEnd, now >= scheduledEnd, quiet >= 120 { return true }
+        if let scheduledEnd, now.timeIntervalSince(scheduledEnd) >= 0, quiet >= 120 { return true }
         return quiet >= 15 * 60
     }
 
@@ -649,20 +723,7 @@ final class ParrotStore {
             await ready.useVocabulary(vocabulary.terms)
             return ready
         }
-        let task = loads[id] ?? {
-            engineStates[id] = .loading
-            let task = Task<any TranscriptionEngine, any Error> {
-                let engine = id.make()
-                try await engine.prepare { fraction in
-                    Task { @MainActor in
-                        if self.engineStates[id] == .loading { self.engineProgress[id] = fraction }
-                    }
-                }
-                return engine
-            }
-            loads[id] = task
-            return task
-        }()
+        let task = loadTask(for: id)
         defer { engineProgress[id] = nil }
         do {
             let engine = try await task.value
@@ -675,6 +736,27 @@ final class ParrotStore {
             engineStates[id] = .failed(error.localizedDescription)
             throw error
         }
+    }
+
+    /// Reuses an in-flight load started during launch or by the first dictation.
+    func loadTask(
+        for id: EngineID,
+        make: @escaping @Sendable (EngineID) -> any TranscriptionEngine = { $0.make() }
+    ) -> Task<any TranscriptionEngine, any Error> {
+        if let task = loads[id] { return task }
+        engineStates[id] = .loading
+        let task = Task.detached(priority: .userInitiated) { [weak self] () throws -> any TranscriptionEngine in
+            let engine = make(id)
+            try await engine.prepare { [weak self] fraction in
+                Task { @MainActor [weak self] in
+                    guard let self, self.engineStates[id] == .loading else { return }
+                    self.engineProgress[id] = fraction
+                }
+            }
+            return engine
+        }
+        loads[id] = task
+        return task
     }
 
     /// Unloads a model and deletes its download to free memory and disk. The model in use and one
