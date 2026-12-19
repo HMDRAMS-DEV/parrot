@@ -51,6 +51,12 @@ Add `TEST_RUNNER_PARROT_ENGINES=parakeetV2,phonon2` to score only some models. T
 
 Parrot keeps recordings for the latest 300 dictations, in `~/Library/Application Support/Parrot/Clips`.
 
+**Microphone startup.** To check the AirPods delay, select an input-only USB mic in Parrot and use AirPods as the Mac's default input and output. With microphone permission already granted, this check opens the selected mic three times and measures time to open and time to first audio. It discards the samples without saving or transcribing them.
+
+```sh
+TEST_RUNNER_PARROT_MIC_CHECK=1 xcodebuild -project Parrot.xcodeproj -scheme Parrot -destination 'platform=macOS' test -only-testing:ParrotTests/RecordingSamplesTests
+```
+
 **Dictation latency.** For longer Option recordings Parrot starts transcribing after 16 seconds and reuses completed windows when you stop. S1-mini checks runs of transcript tokens together. To compare these paths against a single transcription and ordinary greedy cleanup, use at least 30 seconds of local eval clips with Parakeet Ultra and S1-mini already downloaded.
 
 ```sh

@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreAudio
 import Synchronization
 
 /// Records a microphone as 16 kHz mono Float samples, the format every engine takes.
@@ -15,7 +16,7 @@ final class Recorder {
     func start(from input: AudioInput?) async throws {
         let collected = Samples()
         samples = collected
-        session = try await MicSession.open(from: input) { chunk in collected.append(chunk) }
+        session = try await MicSession.open(from: input, preferDirectUSB: true) { chunk in collected.append(chunk) }
     }
 
     /// Stops recording and returns everything captured since `start()`.
@@ -57,27 +58,35 @@ final class Recorder {
     }
 }
 
-/// An audio engine on a microphone, handing 16 kHz mono chunks to `deliver` on the audio
-/// thread. Each session gets a fresh engine, so switching microphones is clean.
+/// A single microphone capture, handing 16 kHz mono chunks to `deliver` on the audio thread.
 ///
 /// Core Audio can spin for minutes while a new engine reads the microphone's format, holding
 /// whatever thread asked. So a session opens, restarts, and stops on its own queue, never the
 /// main thread, and `open` gives up after `timeout`. A stalled session can't be cancelled, but
-/// it no longer freezes Parrot, and the next one gets a fresh engine on a fresh queue.
+/// it no longer freezes Parrot, and the next one gets a fresh queue.
 final class MicSession: @unchecked Sendable {
     static let timeout: TimeInterval = 5
 
-    private let engine = AVAudioEngine()
+    private enum Source {
+        case engine(AVAudioEngine)
+        case usb(AudioDeviceID, AudioDeviceIOProcID)
+    }
+
     private let queue: DispatchQueue
-    /// Only touched on `queue`.
+    /// After initialization only the session queue touches the source and observer.
+    private var source: Source?
     private var observer: (any NSObjectProtocol)?
 
     /// Opens a session off the main thread. Throws `RecorderError.stalled` if it takes longer
     /// than `timeout`; a session that opens after that is stopped.
-    static func open(from input: AudioInput?, onLost: (@MainActor @Sendable (String) -> Void)? = nil, deliver: @escaping @Sendable ([Float]) -> Void) async throws -> MicSession {
+    static func open(from input: AudioInput?, onLost: (@MainActor @Sendable (String) -> Void)? = nil, preferDirectUSB: Bool = false, deliver: @escaping @Sendable ([Float]) -> Void) async throws -> MicSession {
         let queue = DispatchQueue(label: "dev.parrot.mic", qos: .userInitiated)
         return try await withTimeout(timeout, on: queue) {
-            try MicSession(from: input, queue: queue, onLost: onLost, deliver: deliver)
+            // Keep the engine's route recovery for long-running listeners and as a fallback.
+            if preferDirectUSB, let input, let direct = try? MicSession(direct: input, queue: queue, deliver: deliver) {
+                return direct
+            }
+            return try MicSession(from: input, queue: queue, onLost: onLost, deliver: deliver)
         } abandon: { late in
             late.stop()
         }
@@ -88,6 +97,8 @@ final class MicSession: @unchecked Sendable {
     ///   because the microphone was unplugged.
     init(from input: AudioInput?, queue: DispatchQueue = DispatchQueue(label: "dev.parrot.mic", qos: .userInitiated), onLost: (@MainActor @Sendable (String) -> Void)? = nil, deliver: @escaping @Sendable ([Float]) -> Void) throws {
         self.queue = queue
+        let engine = AVAudioEngine()
+        source = .engine(engine)
         if let input { AudioInputs.use(input, on: engine) }
         let node = engine.inputNode
         let format = node.outputFormat(forBus: 0)
@@ -106,7 +117,7 @@ final class MicSession: @unchecked Sendable {
         let operations = OperationQueue()
         operations.underlyingQueue = queue
         observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: operations) { [weak self] _ in
-            guard let engine = self?.engine, !engine.isRunning else { return }
+            guard case .engine(let engine) = self?.source, !engine.isRunning else { return }
             do {
                 try engine.start()
             } catch {
@@ -116,13 +127,58 @@ final class MicSession: @unchecked Sendable {
         }
     }
 
+    /// AVAudioEngine.inputNode first configures the Mac's default mic. With AirPods that can
+    /// cost over a second before we can use the selected USB mic. Open its input stream directly.
+    private init(direct input: AudioInput, queue: DispatchQueue, deliver: @escaping @Sendable ([Float]) -> Void) throws {
+        self.queue = queue
+        let device = AudioHardwareDevice(id: input.id)
+        guard try device.uid == input.uid,
+              try device.transportType == kAudioDeviceTransportTypeUSB else { throw RecorderError.noMicrophone }
+        let streams = try device.streams
+        guard streams.count == 1, let stream = streams.first,
+              try stream.direction == .input else { throw RecorderError.noMicrophone }
+        var description = try stream.virtualFormat
+        let frameBytes = description.mBytesPerFrame
+        guard description.mFormatID == kAudioFormatLinearPCM, frameBytes > 0,
+              let format = AVAudioFormat(streamDescription: &description),
+              format.commonFormat == .pcmFormatFloat32,
+              format.isInterleaved || format.channelCount == 1 else { throw RecorderError.noMicrophone }
+        let converter = try Converter(from: format, deliver: deliver)
+        var proc: AudioDeviceIOProcID?
+        // Core Audio dispatches synchronously. Keep callbacks off the queue that stops the device.
+        let status = AudioDeviceCreateIOProcIDWithBlock(&proc, input.id, Self.callbackQueue) { _, inputData, _, _, _ in
+            guard inputData.pointee.mNumberBuffers == 1 else { return }
+            let buffer = inputData.pointee.mBuffers
+            guard buffer.mNumberChannels == format.channelCount, buffer.mData != nil,
+                  buffer.mDataByteSize > 0, buffer.mDataByteSize % frameBytes == 0,
+                  let pcm = AVAudioPCMBuffer(pcmFormat: format, bufferListNoCopy: inputData, deallocator: nil) else { return }
+            converter.convert(pcm)
+        }
+        guard status == noErr, let proc else { throw RecorderError.noMicrophone }
+        guard AudioDeviceStart(input.id, proc) == noErr else {
+            AudioDeviceDestroyIOProcID(input.id, proc)
+            throw RecorderError.noMicrophone
+        }
+        source = .usb(input.id, proc)
+    }
+
+    private static let callbackQueue = DispatchQueue(label: "dev.parrot.mic-callback", qos: .userInitiated)
+
     /// Stops on the session's queue and returns at once. `deliver` may get a last chunk or two.
     func stop() {
         queue.async { [self] in
             if let observer { NotificationCenter.default.removeObserver(observer) }
             observer = nil
-            engine.inputNode.removeTap(onBus: 0)
-            engine.stop()
+            switch source {
+            case .engine(let engine):
+                engine.inputNode.removeTap(onBus: 0)
+                engine.stop()
+            case .usb(let device, let proc):
+                AudioDeviceStop(device, proc)
+                AudioDeviceDestroyIOProcID(device, proc)
+            case nil: return
+            }
+            source = nil
         }
     }
 }
