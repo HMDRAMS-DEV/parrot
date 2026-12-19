@@ -7,6 +7,15 @@
     <language>en</language>
     <!-- releases -->
     <item>
+      <title>Parrot 0.1.10</title>
+      <pubDate>Sat, 19 Dec 2026 17:57:53 +0000</pubDate>
+      <sparkle:version>11</sparkle:version>
+      <sparkle:shortVersionString>0.1.10</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+      <description><![CDATA[<p>Option dictation starts faster when you select a compatible USB microphone in Parrot and use AirPods as your Mac’s default microphone.</p>]]></description>
+      <enclosure url="https://github.com/HMDRAMS-DEV/parrot/releases/download/v0.1.10/Parrot.dmg" type="application/octet-stream" sparkle:edSignature="nixe5/GHU0Tx+XZzczZ7LYG1kLNm3MdZTgNt00hoYjXWR2kGTQ73SqBPA9quYrcVRV4I6XWNklhBRWTiWVDgAA==" length="45594783"/>
+    </item>
+    <item>
       <title>Parrot 0.1.9</title>
       <pubDate>Thu, 17 Dec 2026 20:07:49 +0000</pubDate>
       <sparkle:version>10</sparkle:version>
