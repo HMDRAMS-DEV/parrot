@@ -16,7 +16,7 @@ final class Recorder {
     func start(from input: AudioInput?) async throws {
         let collected = Samples()
         samples = collected
-        session = try await MicSession.open(from: input, preferDirectUSB: true) { chunk in collected.append(chunk) }
+        session = try await MicSession.open(from: input, preferDirectUSB: true) { chunk, _ in collected.append(chunk) }
     }
 
     /// Stops recording and returns everything captured since `start()`.
@@ -66,6 +66,9 @@ final class Recorder {
 /// it no longer freezes Parrot, and the next one gets a fresh queue.
 final class MicSession: @unchecked Sendable {
     static let timeout: TimeInterval = 5
+    /// The second argument is the uptime of the end of the captured audio, on the
+    /// same clock as NSEvent.timestamp. Callback delivery itself can be much later.
+    typealias Delivery = @Sendable ([Float], TimeInterval) -> Void
 
     private enum Source {
         case engine(AVAudioEngine)
@@ -79,7 +82,7 @@ final class MicSession: @unchecked Sendable {
 
     /// Opens a session off the main thread. Throws `RecorderError.stalled` if it takes longer
     /// than `timeout`; a session that opens after that is stopped.
-    static func open(from input: AudioInput?, onLost: (@MainActor @Sendable (String) -> Void)? = nil, preferDirectUSB: Bool = false, deliver: @escaping @Sendable ([Float]) -> Void) async throws -> MicSession {
+    static func open(from input: AudioInput?, onLost: (@MainActor @Sendable (String) -> Void)? = nil, preferDirectUSB: Bool = false, deliver: @escaping MicSession.Delivery) async throws -> MicSession {
         let queue = DispatchQueue(label: "dev.parrot.mic", qos: .userInitiated)
         return try await withTimeout(timeout, on: queue) {
             // Keep the engine's route recovery for long-running listeners and as a fallback.
@@ -95,11 +98,11 @@ final class MicSession: @unchecked Sendable {
     /// Opens a session on the calling thread. Prefer `open`.
     /// - Parameter onLost: called when the engine stopped and couldn't start again, usually
     ///   because the microphone was unplugged.
-    init(from input: AudioInput?, queue: DispatchQueue = DispatchQueue(label: "dev.parrot.mic", qos: .userInitiated), onLost: (@MainActor @Sendable (String) -> Void)? = nil, deliver: @escaping @Sendable ([Float]) -> Void) throws {
+    init(from input: AudioInput?, queue: DispatchQueue = DispatchQueue(label: "dev.parrot.mic", qos: .userInitiated), onLost: (@MainActor @Sendable (String) -> Void)? = nil, deliver: @escaping MicSession.Delivery) throws {
         self.queue = queue
         let engine = AVAudioEngine()
         source = .engine(engine)
-        if let input { AudioInputs.use(input, on: engine) }
+        if let input { try AudioInputs.use(input, on: engine) }
         let node = engine.inputNode
         let format = node.outputFormat(forBus: 0)
         let sink = try Converter(from: format, deliver: deliver)
@@ -117,9 +120,13 @@ final class MicSession: @unchecked Sendable {
         let operations = OperationQueue()
         operations.underlyingQueue = queue
         observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: operations) { [weak self] _ in
-            guard case .engine(let engine) = self?.source, !engine.isRunning else { return }
+            guard case .engine(let engine) = self?.source else { return }
             do {
-                try engine.start()
+                if let input, !AudioInputs.uses(input, on: engine) {
+                    engine.stop()
+                    try AudioInputs.use(input, on: engine)
+                }
+                if !engine.isRunning { try engine.start() }
             } catch {
                 let message = error.localizedDescription
                 Task { @MainActor in onLost?(message) }
@@ -129,7 +136,7 @@ final class MicSession: @unchecked Sendable {
 
     /// AVAudioEngine.inputNode first configures the Mac's default mic. With AirPods that can
     /// cost over a second before we can use the selected USB mic. Open its input stream directly.
-    private init(direct input: AudioInput, queue: DispatchQueue, deliver: @escaping @Sendable ([Float]) -> Void) throws {
+    private init(direct input: AudioInput, queue: DispatchQueue, deliver: @escaping MicSession.Delivery) throws {
         self.queue = queue
         let device = AudioHardwareDevice(id: input.id)
         guard try device.uid == input.uid,
@@ -146,13 +153,14 @@ final class MicSession: @unchecked Sendable {
         let converter = try Converter(from: format, deliver: deliver)
         var proc: AudioDeviceIOProcID?
         // Core Audio dispatches synchronously. Keep callbacks off the queue that stops the device.
-        let status = AudioDeviceCreateIOProcIDWithBlock(&proc, input.id, Self.callbackQueue) { _, inputData, _, _, _ in
+        let status = AudioDeviceCreateIOProcIDWithBlock(&proc, input.id, Self.callbackQueue) { _, inputData, time, _, _ in
             guard inputData.pointee.mNumberBuffers == 1 else { return }
             let buffer = inputData.pointee.mBuffers
             guard buffer.mNumberChannels == format.channelCount, buffer.mData != nil,
                   buffer.mDataByteSize > 0, buffer.mDataByteSize % frameBytes == 0,
                   let pcm = AVAudioPCMBuffer(pcmFormat: format, bufferListNoCopy: inputData, deallocator: nil) else { return }
-            converter.convert(pcm)
+            let stamp = time.pointee
+            converter.convert(pcm, hostTime: stamp.mFlags.contains(.hostTimeValid) ? stamp.mHostTime : nil)
         }
         guard status == noErr, let proc else { throw RecorderError.noMicrophone }
         guard AudioDeviceStart(input.id, proc) == noErr else {
@@ -209,9 +217,13 @@ func withTimeout<T: Sendable>(_ seconds: TimeInterval, on queue: DispatchQueue, 
 final class Converter: @unchecked Sendable {
     private let converter: AVAudioConverter
     private let output: AVAudioFormat
-    private let deliver: @Sendable ([Float]) -> Void
+    private let deliver: MicSession.Delivery
 
-    init(from input: AVAudioFormat, deliver: @escaping @Sendable ([Float]) -> Void) throws {
+    convenience init(from input: AVAudioFormat, deliver: @escaping @Sendable ([Float]) -> Void) throws {
+        try self.init(from: input) { samples, _ in deliver(samples) }
+    }
+
+    init(from input: AVAudioFormat, deliver: @escaping MicSession.Delivery) throws {
         guard input.sampleRate > 0,
               let output = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: Recorder.sampleRate, channels: 1, interleaved: false),
               let converter = AVAudioConverter(from: input, to: output)
@@ -222,12 +234,12 @@ final class Converter: @unchecked Sendable {
     }
 
     func install(on node: AVAudioInputNode, format: AVAudioFormat) {
-        node.installTap(onBus: 0, bufferSize: 4096, format: format) { [self] buffer, _ in
-            convert(buffer)
+        node.installTap(onBus: 0, bufferSize: 4096, format: format) { [self] buffer, when in
+            convert(buffer, hostTime: when.isHostTimeValid ? when.hostTime : nil)
         }
     }
 
-    func convert(_ buffer: AVAudioPCMBuffer) {
+    func convert(_ buffer: AVAudioPCMBuffer, hostTime: UInt64? = nil) {
         let ratio = output.sampleRate / buffer.format.sampleRate
         let capacity = AVAudioFrameCount((Double(buffer.frameLength) * ratio).rounded(.up)) + 1
         guard let converted = AVAudioPCMBuffer(pcmFormat: output, frameCapacity: capacity) else { return }
@@ -243,7 +255,8 @@ final class Converter: @unchecked Sendable {
             return buffer
         }
         guard error == nil, let channel = converted.floatChannelData?[0] else { return }
-        deliver(Array(UnsafeBufferPointer(start: channel, count: Int(converted.frameLength))))
+        let end = hostTime.map { AVAudioTime.seconds(forHostTime: $0) + Double(buffer.frameLength) / buffer.format.sampleRate }
+        deliver(Array(UnsafeBufferPointer(start: channel, count: Int(converted.frameLength))), end ?? ProcessInfo.processInfo.systemUptime)
     }
 }
 

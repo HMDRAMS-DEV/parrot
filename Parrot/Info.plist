@@ -17,9 +17,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.1.10</string>
+	<string>0.1.11</string>
 	<key>CFBundleVersion</key>
-	<string>11</string>
+	<string>12</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.productivity</string>
 	<key>LSUIElement</key>
@@ -31,7 +31,7 @@
 	<key>NSHumanReadableCopyright</key>
 	<string>MIT License</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Parrot listens while you dictate, then turns your speech into text on this Mac.</string>
+	<string>Parrot turns speech into text on this Mac. Wake word and Paste last phrase keep your chosen microphone on while enabled.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Parrot can use Apple's on-device speech recognizer to turn your speech into text.</string>
 	<key>SUEnableAutomaticChecks</key>

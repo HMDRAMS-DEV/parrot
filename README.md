@@ -6,8 +6,9 @@ Local dictation for the macOS menu bar. Say "Oy" or tap Option, speak, and Parro
 
 - **Say the wake word.** Turn on **Listen for "Oy"** in the popover and pick a microphone. Start a sentence with "Oy" and Parrot types the rest when you pause for a second. Only the start of a sentence counts, so mentioning a parrot mid-sentence doesn't trigger it. "Parrot" also works, or pick your own word.
 - **Tap Option to start and stop.** A short sound plays and a red dot appears on the parrot in the menu bar while Parrot listens. A hollow dot means it's writing the text down. Option-shortcuts and Option-clicks still work, because only a quick tap of Option on its own counts.
-- **Paste where you are.** Parrot copies the text, presses Command-V for you, then puts your clipboard back. Clipboard managers skip the dictation.
-- **History.** Every dictation, searchable, with the model used, recording length, and how long the text took.
+- **Paste last phrase.** Choose a microphone and turn on **Paste last phrase** in the menu bar or Settings. Speak, then tap Option or double-click in a text field while the parrot is green. Tapping Option transcribes, cleans up, pastes with Command-V, and saves to History while keeping the mic listening. Double-clicking inserts your current phrase directly into the clicked text field without using the clipboard or History. Set **Pause limit** to choose how long you can pause between thoughts. A blue dot means the mic is waiting, green bars mean speech, a green dot means the phrase is ready, purple means transcription, and a checkmark confirms insertion. If the icon turns orange, open Parrot to see why.
+- **Paste where you are.** For Option and wake-word dictation, Parrot copies the text, presses Command-V for you, then puts your clipboard back. Clipboard managers skip the dictation.
+- **History.** Search Option and wake-word dictations, with the model used, recording length, and how long the text took.
 - **Local models, your pick.** Parakeet Ultra by default. Switch in the popover.
 - **Cleanup.** A small on-device model fixes punctuation and capitals and drops um and uh. Pick one under Cleanup, or Off:
   - S1-mini by Superwhisper, the default (Qwen3 0.6B, Apache 2.0), run with MLX. It also resolves self-corrections ("forty two no sorry forty three" becomes "43") and writes numbers, times, and emails. English. A 630 MB download to `~/Library/Application Support/Parrot/Models` on first launch. Dictations skip cleanup until it's ready, then about 0.2 seconds per sentence. Since it drops corrected words, Parrot instead checks it added no words you didn't say. Run it on the model card examples with `TEST_RUNNER_PARROT_S1MINI=1 xcodebuild ... test -only-testing:ParrotTests/S1MiniCheck`.
@@ -49,7 +50,15 @@ TEST_RUNNER_PARROT_EVAL=1 xcodebuild -project Parrot.xcodeproj -scheme Parrot -d
 
 Add `TEST_RUNNER_PARROT_ENGINES=parakeetV2,phonon2` to score only some models. The report prints a WER, load time, transcription time, and speed per model, followed by every clip each model got wrong. It also lands in `$TMPDIR/ParrotEval/report.md`. WER ignores case and punctuation but not number formatting, so "12%" against "twelve percent" counts as errors.
 
-Parrot keeps recordings for the latest 300 dictations, in `~/Library/Application Support/Parrot/Clips`.
+Parrot keeps recordings for the latest 300 Option and wake-word dictations in `~/Library/Application Support/Parrot/Clips`.
+
+**Paste last phrase** is off by default and replaces wake-word listening when enabled. The mic stays open while a local voice detector tracks pauses. Choose 1, 3, 5, 8, or 15 seconds under **Pause limit**. The default is 8 seconds. After that much silence, speaking starts a new phrase. You have at least 15 seconds of silence to trigger paste before the phrase expires. Parrot holds at most 2 minutes, including pauses, in a 3.84 MB audio buffer in memory. It clears the phrase after use or when the paste window expires. It also clears the buffer if you change the pause limit, disable the mode, disconnect the mic, start manual dictation or call notes, or lock or sleep the screen. Tapping Option while a phrase is buffered transcribes, runs cleanup and vocabulary, pastes via Command-V, and saves to History without restarting the microphone. Double-clicking in a supported field uses the local speech model and vocabulary, skips cleanup, verifies focus, and sends text input directly without using the clipboard or History.
+
+**Last phrase latency.** Run the detector and Parakeet Ultra on synthetic speech without opening the mic. The test times the simulated click through transcription, excluding app and mouse event handling.
+
+```sh
+TEST_RUNNER_PARROT_PHRASE_CHECK=1 xcodebuild -project Parrot.xcodeproj -scheme Parrot -destination 'platform=macOS' test -only-testing:ParrotTests/PhraseCheck
+```
 
 **Microphone startup.** To check the AirPods delay, select an input-only USB mic in Parrot and use AirPods as the Mac's default input and output. With microphone permission already granted, this check opens the selected mic three times and measures time to open and time to first audio. It discards the samples without saving or transcribing them.
 
@@ -70,7 +79,7 @@ The test checks both transcripts for equality and prints the time spent after si
 - **Microphone**, asked for the first time you dictate.
 - **System Audio Recording Only**, asked for the first time you record a call. If it's denied, the "Them" side stays silent. Change it in System Settings > Privacy & Security > Screen & System Audio Recording.
 - **Calendars** and **Notifications**, asked when you turn on meeting reminders. Parrot only reads events.
-- **Accessibility**, to see the Option key in other apps and to press Command-V. Without it, Parrot only hears Option while its own popover is open, and it copies instead of pasting.
+- **Accessibility**, to see the Option key in other apps, press Command-V, and check and fill the text field you double-click. Paste last phrase requires this permission.
 
 Debug and Release builds are both signed with the HMDFV Inc. Developer ID, so the grants survive rebuilds.
 

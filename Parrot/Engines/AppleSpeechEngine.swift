@@ -27,24 +27,54 @@ actor AppleSpeechEngine: TranscriptionEngine {
     func transcribe(_ samples: [Float]) async throws -> String {
         try await prepare()
         guard let supported = await SpeechTranscriber.supportedLocale(equivalentTo: locale) else { return "" }
-
-        // The analyzer reads files in any format, so the clip goes through a temporary WAV.
-        let url = FileManager.default.temporaryDirectory.appending(path: "parrot-\(UUID().uuidString).wav")
-        defer { try? FileManager.default.removeItem(at: url) }
-        try WAV.write(samples, to: url)
+        try Task.checkCancellation()
+        guard !samples.isEmpty else { return "" }
 
         let transcriber = SpeechTranscriber(locale: supported, preset: .transcription)
         let analyzer = SpeechAnalyzer(modules: [transcriber])
+        guard let analyzerFormat = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]),
+              let input = try Self.audioBuffer(samples, format: analyzerFormat) else { return "" }
+        let inputs = AsyncStream<AnalyzerInput> { continuation in
+            continuation.yield(AnalyzerInput(buffer: input))
+            continuation.finish()
+        }
         async let text = transcriber.results.reduce(into: "") { text, result in
             text += String(result.text.characters)
         }
-        let file = try AVAudioFile(forReading: url)
-        if let last = try await analyzer.analyzeSequence(from: file) {
-            try await analyzer.finalizeAndFinish(through: last)
-        } else {
+        do {
+            if let last = try await analyzer.analyzeSequence(inputs) {
+                try await analyzer.finalizeAndFinish(through: last)
+            } else {
+                await analyzer.cancelAndFinishNow()
+            }
+            try Task.checkCancellation()
+            return try await text.trimmingCharacters(in: .whitespacesAndNewlines)
+        } catch {
             await analyzer.cancelAndFinishNow()
+            throw error
         }
-        return try await text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func audioBuffer(_ samples: [Float], format: AVAudioFormat) throws -> AVAudioPCMBuffer? {
+        guard !samples.isEmpty,
+              let sourceFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: Recorder.sampleRate, channels: 1, interleaved: false),
+              let source = AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: AVAudioFrameCount(samples.count)) else { return nil }
+        source.frameLength = AVAudioFrameCount(samples.count)
+        samples.withUnsafeBufferPointer { source.floatChannelData?[0].update(from: $0.baseAddress!, count: samples.count) }
+        guard sourceFormat != format else { return source }
+        guard let converter = AVAudioConverter(from: sourceFormat, to: format) else { return nil }
+        let capacity = AVAudioFrameCount(ceil(Double(samples.count) * format.sampleRate / sourceFormat.sampleRate)) + 1
+        guard let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else { return nil }
+        var supplied = false
+        var conversionError: NSError?
+        converter.convert(to: output, error: &conversionError) { _, status in
+            guard !supplied else { status.pointee = .endOfStream; return nil }
+            supplied = true
+            status.pointee = .haveData
+            return source
+        }
+        if let conversionError { throw conversionError }
+        return output
     }
 }
 

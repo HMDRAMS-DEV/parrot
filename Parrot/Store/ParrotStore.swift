@@ -41,7 +41,11 @@ final class ParrotStore {
         case failed(String)
     }
 
-    private(set) var phase = Phase.idle
+    private(set) var phase = Phase.idle {
+        didSet {
+            if lastPhraseOn, (phase == .idle) != (oldValue == .idle) { updateListener() }
+        }
+    }
     /// A model picked in the popover that isn't on this Mac yet. Parrot asks before downloading it.
     enum PendingDownload: Equatable {
         case engine(EngineID)
@@ -71,7 +75,11 @@ final class ParrotStore {
     let vocabulary = Vocabulary()
     @ObservationIgnored private(set) lazy var calls = Calls()
     let meetings = Meetings()
-    private(set) var callState = CallState.off
+    private(set) var callState = CallState.off {
+        didSet {
+            if lastPhraseOn, (callState == .off) != (oldValue == .off) { updateListener() }
+        }
+    }
     /// Utterances from the current call still waiting to be transcribed.
     private(set) var callBacklog = 0
     /// The call being recorded, then the last one recorded.
@@ -84,26 +92,58 @@ final class ParrotStore {
     // An immediate Option tap or meeting action still resolves the selected mic during discovery.
     var inputs: [AudioInput] { cachedInputs ?? AudioInputs.all() }
     private(set) var handsFree = HandsFree.off
+    private let defaults: UserDefaults
+    private enum ListeningMode { case off, wakeWord, lastPhrase }
+    private var listeningMode: ListeningMode {
+        didSet {
+            defaults.set(listeningMode == .wakeWord, forKey: Keys.handsFree)
+            defaults.set(listeningMode == .lastPhrase, forKey: Keys.lastPhrase)
+            updateListener()
+        }
+    }
 
     /// The microphone for both modes. nil is the system default.
     var inputUID: String? {
         didSet {
-            UserDefaults.standard.set(inputUID, forKey: Keys.input)
+            defaults.set(inputUID, forKey: Keys.input)
             updateListener()
+        }
+    }
+
+    /// The silence interval used to finish a phrase in Paste last phrase mode.
+    var phrasePause: PhrasePause {
+        didSet {
+            guard phrasePause != oldValue else { return }
+            defaults.set(phrasePause.rawValue, forKey: Keys.phrasePause)
+            if lastPhraseOn {
+                stopPhraseListener()
+                updateListener()
+            }
         }
     }
 
     /// Listen all the time for the wake word.
     var handsFreeOn: Bool {
-        didSet {
-            UserDefaults.standard.set(handsFreeOn, forKey: Keys.handsFree)
-            updateListener()
-        }
+        get { listeningMode == .wakeWord }
+        set { listeningMode = newValue ? .wakeWord : .off }
+    }
+
+    var lastPhraseOn: Bool {
+        get { listeningMode == .lastPhrase }
+        set { listeningMode = newValue ? .lastPhrase : .off }
+    }
+
+    var listeningForPhrase: Bool { lastPhraseOn && handsFree == .listening }
+    private var phraseActivity: PhraseActivity = .quiet
+    private var phraseFeedback: PhraseStatus?
+    var phraseStatus: PhraseStatus? {
+        guard listeningForPhrase else { return nil }
+        return phraseFeedback ?? .listening(phraseActivity)
     }
 
     /// The word that starts hands-free dictation, as the user typed it.
     var wakeWord: String {
-        didSet { UserDefaults.standard.set(wakeWord, forKey: Keys.wakeWord) }
+        didSet { defaults.set(wakeWord, forKey: Keys.wakeWord) }
     }
 
     /// The wake word as Parrot hears it, for showing: "Hey jarvis!" is "Jarvis".
@@ -114,23 +154,27 @@ final class ParrotStore {
     /// Tidy punctuation and drop filler words with a small local model before pasting.
     var cleanupOn: Bool {
         didSet {
-            UserDefaults.standard.set(cleanupOn, forKey: Keys.cleanup)
+            defaults.set(cleanupOn, forKey: Keys.cleanup)
             warmCleaner()
         }
     }
 
     var cleanerID: CleanerID {
         didSet {
-            UserDefaults.standard.set(cleanerID.rawValue, forKey: Keys.cleaner)
+            defaults.set(cleanerID.rawValue, forKey: Keys.cleaner)
             warmCleaner()
         }
     }
 
     var engineID: EngineID {
         didSet {
-            if engineID != oldValue { endPreview() }
-            UserDefaults.standard.set(engineID.rawValue, forKey: Keys.engine)
+            if engineID != oldValue {
+                endPreview()
+                if lastPhraseOn { stopPhraseListener() }
+            }
+            defaults.set(engineID.rawValue, forKey: Keys.engine)
             warm(engineID)
+            if lastPhraseOn { updateListener() }
         }
     }
 
@@ -140,10 +184,16 @@ final class ParrotStore {
     @ObservationIgnored private var loads: [EngineID: Task<any TranscriptionEngine, any Error>] = [:]
     @ObservationIgnored private lazy var monitor = OptionTapMonitor { [weak self] in self?.toggle() }
     @ObservationIgnored private let listener = WakeListener()
+    @ObservationIgnored private let phraseListener = PhraseListener()
+    @ObservationIgnored private let phraseTargetMonitor = PhraseTargetMonitor()
+    @ObservationIgnored private var phraseTask: Task<Void, Never>?
+    @ObservationIgnored private var phraseInput: AudioInput?
+    @ObservationIgnored private var feedbackTimer: Task<Void, Never>?
+    @ObservationIgnored private var feedbackTiming = PhraseFeedback()
+    @ObservationIgnored private var screen = ScreenState()
     @ObservationIgnored private var started = false
     /// The microphone is opening for a dictation. Taps meanwhile are ignored.
     @ObservationIgnored private var opening = false
-    @ObservationIgnored private var screenAway = false
     @ObservationIgnored private var awaitingTimeout: Task<Void, Never>?
     /// The utterance being checked for the wake word before it ends, by its start time.
     /// `settled` once it woke Parrot, clearly didn't, or ended. `heard` is what followed the wake
@@ -162,13 +212,15 @@ final class ParrotStore {
     @ObservationIgnored private let appleCleaner = AppleCleaner()
     @ObservationIgnored private let s1Mini = S1MiniCleaner()
 
-    init() {
-        engineID = UserDefaults.standard.string(forKey: Keys.engine).flatMap(EngineID.init) ?? .default
-        inputUID = UserDefaults.standard.string(forKey: Keys.input)
-        handsFreeOn = UserDefaults.standard.bool(forKey: Keys.handsFree)
-        wakeWord = UserDefaults.standard.string(forKey: Keys.wakeWord) ?? WakeWord.standard
-        cleanupOn = UserDefaults.standard.object(forKey: Keys.cleanup) as? Bool ?? true
-        cleanerID = UserDefaults.standard.string(forKey: Keys.cleaner).flatMap(CleanerID.init) ?? .default
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        engineID = defaults.string(forKey: Keys.engine).flatMap(EngineID.init) ?? .default
+        inputUID = defaults.string(forKey: Keys.input)
+        phrasePause = PhrasePause(rawValue: defaults.integer(forKey: Keys.phrasePause)) ?? .default
+        listeningMode = defaults.bool(forKey: Keys.lastPhrase) ? .lastPhrase : (defaults.bool(forKey: Keys.handsFree) ? .wakeWord : .off)
+        wakeWord = defaults.string(forKey: Keys.wakeWord) ?? WakeWord.standard
+        cleanupOn = defaults.object(forKey: Keys.cleanup) as? Bool ?? true
+        cleanerID = defaults.string(forKey: Keys.cleaner).flatMap(CleanerID.init) ?? .default
 
         // Overlap Core ML and Core Audio setup with SwiftUI launch. start() consumes the
         // same load when the menu appears, including any error or download in progress.
@@ -216,7 +268,10 @@ final class ParrotStore {
                 let trusted = Permissions.accessibility
                 // Monitors installed before the grant can stay deaf to other apps, so start over.
                 if trusted && !accessibility { monitor.restart() }
-                accessibility = trusted
+                if trusted != accessibility {
+                    accessibility = trusted
+                    if lastPhraseOn { updateListener() }
+                }
                 try? await Task.sleep(for: .seconds(accessibility ? 30 : 2))
             }
         }
@@ -224,7 +279,15 @@ final class ParrotStore {
 
     func toggle() {
         switch phase {
-        case .idle: Task { await startRecording() }
+        case .idle:
+            if listeningForPhrase, phraseTask != nil {
+                return
+            }
+            if listeningForPhrase, phraseActivity != .quiet {
+                pasteLastPhraseByOption()
+            } else {
+                Task { await startRecording() }
+            }
         case .recording: Task { await finishRecording() }
         case .awaitingWords, .hearing: cancel()
         case .transcribing: break
@@ -259,7 +322,11 @@ final class ParrotStore {
         }
         guard !opening else { return }
         opening = true
-        defer { opening = false }
+        if lastPhraseOn { updateListener() }
+        defer {
+            opening = false
+            if lastPhraseOn, phase == .idle { updateListener() }
+        }
         do {
             try await recorder.start(from: input)
             // Hands-free may have woken while the microphone opened.
@@ -407,30 +474,40 @@ final class ParrotStore {
     /// Starts or stops listening to match the setting, the microphone, and the screen.
     private func updateListener() {
         guard started else { return }
-        // A restart loses the utterance being heard, so don't wait for its end.
-        if case .hearing = phase { phase = .idle }
+        // A mode or microphone change discards the wake word that was in progress.
         early = nil
-        guard handsFreeOn else {
-            listener.stop()
-            handsFree = .off
-            return
+        if case .hearing = phase { phase = .idle }
+        if !handsFreeOn, case .awaitingWords = phase {
+            awaitingTimeout?.cancel()
+            phase = .idle
         }
-        guard !screenAway else {
-            listener.stop()
-            handsFree = .paused
+        if !lastPhraseOn { stopPhraseListener() }
+        if !handsFreeOn { listener.stop() }
+        guard listeningMode != .off else { handsFree = .off; return }
+        guard !screen.away, !lastPhraseOn || (phase == .idle && !opening && callState == .off) else {
+            pauseListening(.paused)
             return
         }
         // Hands-free needs a chosen microphone. Listening on the built-in mic all day by accident
         // would be a surprise, so an unplugged mic means wait, not fall back.
         guard let input else {
-            listener.stop()
-            handsFree = .waitingForMic
+            pauseListening(.waitingForMic)
             return
         }
         guard Permissions.microphone == .authorized else {
-            Task {
-                if await Permissions.requestMicrophone() { updateListener() }
+            if Permissions.microphone == .notDetermined {
+                pauseListening(.loading)
+                Task {
+                    _ = await Permissions.requestMicrophone()
+                    updateListener()
+                }
+            } else {
+                pauseListening(.failed("Allow microphone access in System Settings."))
             }
+            return
+        }
+        if lastPhraseOn {
+            updatePhraseListener(from: input)
             return
         }
         handsFree = .loading
@@ -439,7 +516,7 @@ final class ParrotStore {
         } onUtterance: { [weak self] utterance in
             self?.heard(utterance)
         } onFailure: { [weak self] message in
-            guard let self else { return }
+            guard let self, handsFreeOn else { return }
             listener.stop()
             cachedInputs = AudioInputs.all()
             if input.uid == inputUID, inputs.contains(input) {
@@ -451,14 +528,176 @@ final class ParrotStore {
         // The detector loads within a second or two. It reports failure through the callback.
         Task {
             try? await Task.sleep(for: .seconds(1))
-            if handsFree == .loading { handsFree = .listening }
+            if handsFreeOn, handsFree == .loading { handsFree = .listening }
+        }
+    }
+
+    private func pauseListening(_ state: HandsFree) {
+        listener.stop()
+        stopPhraseListener()
+        handsFree = state
+    }
+
+    private func updatePhraseListener(from input: AudioInput) {
+        guard accessibility else {
+            pauseListening(.failed("Allow Accessibility in System Settings."))
+            return
+        }
+        guard phraseInput != input else { return }
+        stopPhraseListener()
+        guard engineStates[engineID] == .ready else {
+            if case .failed(let error) = engineStates[engineID] { handsFree = .failed(error) }
+            else { handsFree = .loading }
+            return
+        }
+        guard phraseTargetMonitor.start(onTap: { [weak self] target in self?.handlePhraseTap(target) }) else {
+            handsFree = .failed("Couldn’t detect double-clicks. Turn this mode off and on to retry.")
+            return
+        }
+        phraseInput = input
+        handsFree = .loading
+        phraseListener.start(from: input, pause: phrasePause) { [weak self] in
+            if !Task.isCancelled { self?.handsFree = .listening }
+        } onActivity: { [weak self] activity in
+            guard let self else { return }
+            phraseActivity = activity
+            if activity == .speaking, phraseTask == nil, phraseFeedback != .transcribing { clearPhraseFeedback() }
+        } onFailure: { [weak self] message in
+            self?.pauseListening(.failed(message))
+        }
+    }
+
+    private func stopPhraseListener() {
+        phraseTask?.cancel()
+        phraseTask = nil
+        clearPhraseFeedback()
+        phraseActivity = .quiet
+        phraseInput = nil
+        phraseListener.stop()
+        phraseTargetMonitor.stop()
+    }
+
+    private func clearPhraseFeedback() {
+        feedbackTimer?.cancel()
+        feedbackTimer = nil
+        feedbackTiming.clear()
+        phraseFeedback = nil
+    }
+
+    private func showPhraseFeedback(_ status: PhraseStatus) {
+        feedbackTimer?.cancel()
+        let now = ContinuousClock.now
+        feedbackTiming.finish(status, at: now)
+        phraseFeedback = feedbackTiming.status(at: now)
+        // Let even very fast transcriptions register in the menu bar. Insertion and
+        // handling the next double-click never wait for this display timer.
+        feedbackTimer = Task { [weak self, timing = feedbackTiming] in
+            var instant = now
+            while let next = timing.nextChange(after: instant) {
+                do { try await Task.sleep(until: next, clock: .continuous) } catch { return }
+                guard !Task.isCancelled else { return }
+                instant = .now
+                self?.phraseFeedback = timing.status(at: instant)
+            }
+        }
+    }
+
+    /// Manual Option-tap paste while passive listening is active: stops the current buffered
+    /// phrase, transcribes it, runs cleanup/vocabulary, and pastes via Cmd+V in any focused app.
+    private func pasteLastPhraseByOption() {
+        guard listeningForPhrase, phraseTask == nil else { return }
+        guard let engine = engines[engineID] else {
+            showPhraseFeedback(.failed)
+            return
+        }
+        let tapUptime = ProcessInfo.processInfo.systemUptime
+        let id = engineID
+        clearPhraseFeedback()
+        phraseTask = Task {
+            defer { if !Task.isCancelled { phraseTask = nil } }
+            guard !Task.isCancelled else { return }
+            let audio = await phraseListener.take(at: tapUptime)
+            guard !Task.isCancelled, listeningForPhrase else { return }
+            guard let audio else {
+                showPhraseFeedback(.noSpeech)
+                return
+            }
+            Sound.stop.play()
+            feedbackTiming.start(at: .now)
+            phraseFeedback = .transcribing
+            let clock = ContinuousClock.now
+            let since = Date.now.addingTimeInterval(-Double(audio.count) / Recorder.sampleRate)
+            do {
+                let text = try await engine.transcribe(audio)
+                guard !Task.isCancelled, listeningForPhrase else { return }
+                let heard = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !heard.isEmpty else {
+                    showPhraseFeedback(.noWords)
+                    return
+                }
+                await deliver(heard, samples: audio, since: since, engine: id, startedWork: clock)
+                guard !Task.isCancelled, listeningForPhrase else { return }
+                showPhraseFeedback(.pasted)
+            } catch {
+                if !Task.isCancelled { showPhraseFeedback(.failed) }
+            }
+        }
+    }
+
+    /// This path never calls deliver(), which writes a clip, history and the pasteboard.
+    private func handlePhraseTap(_ result: Result<PhraseTarget, PhraseBlock>) {
+        guard listeningForPhrase, phraseTask == nil else { return }
+        switch result {
+        case .failure(let reason):
+            // Ordinary double-clicks outside text fields shouldn't flash a warning all day.
+            if reason != .notField || phraseActivity != .quiet {
+                showPhraseFeedback(.blocked(reason))
+            }
+        case .success(let target):
+            guard let engine = engines[engineID] else {
+                showPhraseFeedback(.failed)
+                return
+            }
+            clearPhraseFeedback()
+            phraseTask = Task {
+                defer { if !Task.isCancelled { phraseTask = nil } }
+                guard !Task.isCancelled else { return }
+                let audio = await phraseListener.take(at: target.uptime)
+                guard !Task.isCancelled, listeningForPhrase else { return }
+                guard let audio else {
+                    showPhraseFeedback(.noSpeech)
+                    return
+                }
+                feedbackTiming.start(at: .now)
+                phraseFeedback = .transcribing
+                do {
+                    let text = try await engine.transcribe(audio)
+                    guard !Task.isCancelled, listeningForPhrase else { return }
+                    let applied = Vocabulary.apply(vocabulary.terms, to: text.trimmingCharacters(in: .whitespacesAndNewlines))
+                    guard !applied.isEmpty else {
+                        showPhraseFeedback(.noWords)
+                        return
+                    }
+                    let insertion = await target.insert(applied)
+                    guard !Task.isCancelled, listeningForPhrase else { return }
+                    switch insertion {
+                    case .success:
+                        notice = nil
+                        showPhraseFeedback(.pasted)
+                    case .failure(let reason):
+                        showPhraseFeedback(.blocked(reason))
+                    }
+                } catch {
+                    if !Task.isCancelled { showPhraseFeedback(.failed) }
+                }
+            }
         }
     }
 
     /// Checks the start of an utterance while it's still going, so the start sound plays as soon
     /// as the wake word is said instead of after the pause.
     private func heardPartial(_ partial: WakeListener.Utterance) {
-        guard phase == .idle else { return }
+        guard handsFreeOn, phase == .idle else { return }
         if early?.start != partial.startedAt { early = (partial.startedAt, false, false, nil) }
         guard let current = early, !current.settled, !current.checking else { return }
         early?.checking = true
@@ -480,6 +719,7 @@ final class ParrotStore {
     }
 
     private func heard(_ utterance: WakeListener.Utterance) {
+        guard handsFreeOn else { return }
         handsFree = .listening
         var wokeEarly = false
         if case .hearing = phase, early?.start == utterance.startedAt { wokeEarly = true }
@@ -507,10 +747,12 @@ final class ParrotStore {
     /// Transcribes only the first couple of seconds, which is enough to hear the wake word. Most
     /// utterances aren't meant for Parrot, so this keeps the work small.
     private func checkForWakeWord(_ utterance: WakeListener.Utterance) async {
+        guard handsFreeOn else { return }
         let id = engineID
         let clock = ContinuousClock.now
         let head = Array(utterance.samples.prefix(Int(2.5 * Recorder.sampleRate)))
         guard let text = try? await engine(id).transcribe(head) else { return }
+        guard handsFreeOn else { return }
         let match = WakeWord.match(text, word: wakeWord)
         if head.count == utterance.samples.count { WakeLog.add(text, triggered: match != nil) }
         guard let rest = match, phase == .idle else { return }
@@ -547,6 +789,7 @@ final class ParrotStore {
         let clock = ContinuousClock.now
         do {
             var text = try await engine(id).transcribe(utterance.samples).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard handsFreeOn else { phase = .idle; return }
             if let heardStart {
                 // The start already matched, so keep the dictation even if the whole utterance
                 // hears the wake word differently. Long ones often do.
@@ -567,22 +810,32 @@ final class ParrotStore {
         }
     }
 
-    /// Stops listening while the screen is locked or asleep, and picks back up after.
+    // Waking the display at the lock screen must not reopen the microphone.
+    struct ScreenState {
+        var sleeping = false
+        var locked = false
+        var inactive = false
+        var away: Bool { sleeping || locked || inactive }
+    }
+
     private func watchScreen() {
         let workspace = NSWorkspace.shared.notificationCenter
         let distributed = DistributedNotificationCenter.default()
-        let away: [(NotificationCenter, Notification.Name, Bool)] = [
-            (workspace, NSWorkspace.screensDidSleepNotification, true),
-            (workspace, NSWorkspace.screensDidWakeNotification, false),
-            (distributed, Notification.Name("com.apple.screenIsLocked"), true),
-            (distributed, Notification.Name("com.apple.screenIsUnlocked"), false),
+        let events: [(NotificationCenter, Notification.Name, WritableKeyPath<ScreenState, Bool> & Sendable, Bool)] = [
+            (workspace, NSWorkspace.screensDidSleepNotification, \.sleeping, true),
+            (workspace, NSWorkspace.screensDidWakeNotification, \.sleeping, false),
+            (workspace, NSWorkspace.sessionDidResignActiveNotification, \.inactive, true),
+            (workspace, NSWorkspace.sessionDidBecomeActiveNotification, \.inactive, false),
+            (distributed, Notification.Name("com.apple.screenIsLocked"), \.locked, true),
+            (distributed, Notification.Name("com.apple.screenIsUnlocked"), \.locked, false),
         ]
-        for (center, name, isAway) in away {
+        for (center, name, key, value) in events {
             center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    guard let self, self.screenAway != isAway else { return }
-                    self.screenAway = isAway
-                    self.updateListener()
+                    guard let self else { return }
+                    let wasAway = self.screen.away
+                    self.screen[keyPath: key] = value
+                    if self.screen.away != wasAway { self.updateListener() }
                 }
             }
         }
@@ -774,7 +1027,10 @@ final class ParrotStore {
     /// Loads the engine in the background, so the first dictation doesn't wait on a download.
     func warm(_ id: EngineID) {
         guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
-        Task { _ = try? await engine(id) }
+        Task {
+            _ = try? await engine(id)
+            if id == engineID, lastPhraseOn { updateListener() }
+        }
     }
 
     /// Runs one past recording through an engine, for side-by-side comparison.
@@ -804,6 +1060,8 @@ enum Keys {
     static let engine = "engine"
     static let input = "input"
     static let handsFree = "handsFree"
+    static let lastPhrase = "lastPhrase"
+    static let phrasePause = "phrasePause"
     static let cleanup = "cleanup"
     static let cleaner = "cleaner"
     static let wakeWord = "wakeWord"

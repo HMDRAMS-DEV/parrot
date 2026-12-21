@@ -5,7 +5,11 @@ struct MenuBarLabel: View {
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        Image(nsImage: MenuBarIcon.image(for: store.phase, onCall: store.callState != .off))
+        let phrase = store.phraseStatus
+        let label = phrase.map { "Parrot, \($0.title)" } ?? "Parrot"
+        Image(nsImage: MenuBarIcon.image(for: store.phase, onCall: store.callState != .off, phrase: phrase))
+            .accessibilityLabel(label)
+            .help(label)
             .task {
                 // The menu bar is always there, so it hands the store a way to open Calls when a
                 // call's summary is ready, even if the popover is closed.
@@ -169,6 +173,21 @@ struct PopoverView: View {
     }
 }
 
+struct PhraseStatusLabel: View {
+    let status: PhraseStatus
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Image(systemName: status.symbol)
+                .foregroundStyle(Color(nsColor: status.color))
+                .accessibilityHidden(true)
+            Text(status.title)
+                .foregroundStyle(.primary)
+        }
+        .font(.system(size: 13, weight: .medium))
+    }
+}
+
 private struct StatusText: View {
     @Environment(ParrotStore.self) private var store
 
@@ -176,7 +195,19 @@ private struct StatusText: View {
         Group {
             switch store.phase {
             case .idle:
-                Text(store.handsFree == .listening ? "Say “\(store.wakeWordName)” or tap ⌥" : "Tap ⌥ to dictate")
+                if let status = store.phraseStatus {
+                    PhraseStatusLabel(status: status)
+                } else if store.lastPhraseOn {
+                    switch store.handsFree {
+                    case .loading, .off: Text("Starting…")
+                    case .waitingForMic: Text("Waiting for mic")
+                    case .paused: Text("Paused")
+                    case .failed: Text("Can’t listen")
+                    case .listening: EmptyView()
+                    }
+                } else {
+                    Text(store.handsFree == .listening ? "Say “\(store.wakeWordName)” or tap ⌥" : "Tap ⌥ to dictate")
+                }
             case .recording(let since):
                 HStack(spacing: 8) {
                     TimelineView(.periodic(from: since, by: 1)) { context in
@@ -282,7 +313,7 @@ struct EnginePicker: View {
     }
 }
 
-/// The microphone, and whether to listen for the wake word all the time.
+/// Two ways to listen on a chosen microphone. Only one can be active at once.
 struct HandsFreeTile: View {
     @Environment(ParrotStore.self) private var store
 
@@ -317,7 +348,40 @@ struct HandsFreeTile: View {
                 }
                 .help("One word. A short, unusual word works best, since everyday words wake Parrot by mistake. Oy and Parrot also catch common mishearings.")
             }
+            SettingRow("Paste last phrase", note: phraseNote) {
+                Toggle("Paste last phrase", isOn: $store.lastPhraseOn)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .accessibilityHint(phraseNote)
+            }
+            .help("Keeps up to 2 minutes in memory. Turning this on turns off the wake word.")
+            if store.lastPhraseOn {
+                SettingRow("Pause limit", note: "Shorter pauses stay in the same phrase.") {
+                    Picker("Pause limit", selection: $store.phrasePause) {
+                        ForEach(PhrasePause.allCases, id: \.self) { pause in
+                            Text(Duration.seconds(pause.rawValue).formatted(.units(allowed: [.seconds], width: .wide)))
+                                .tag(pause)
+                        }
+                    }
+                    .labelsHidden()
+                    .buttonSizing(.flexible)
+                    .frame(width: pickerWidth)
+                    .accessibilityHint("After this much silence, speaking starts a new phrase.")
+                }
+                .help("Changing the pause limit clears the current phrase.")
+            }
         }
+    }
+
+    private var phraseNote: String {
+        guard store.lastPhraseOn else {
+            return "Keeps the mic on. Double-click in a text field to paste what you just said."
+        }
+        if case .paused = store.handsFree {
+            return store.callState != .off || store.phase != .idle ? "Paused while recording or transcribing." : "Paused while the screen is locked or asleep."
+        }
+        return store.phraseStatus?.note(for: store.phrasePause) ?? status ?? "Starting…"
     }
 
     /// The status line up top already says what to say, so listening needs no note.
@@ -327,7 +391,7 @@ struct HandsFreeTile: View {
         case .listening: nil
         case .waitingForMic: store.inputUID == nil ? "Pick a microphone above. Parrot only listens hands-free on one you choose." : "Waiting for the microphone to connect."
         case .paused: "Paused while the screen is locked."
-        case .failed(let message): "Stopped: \(message)"
+        case .failed(let message): message
         }
     }
 }

@@ -1,44 +1,39 @@
 import AppKit
 
-/// The menu bar glyph: the app icon's geometric parrot in one color, with a red dot while recording, a hollow dot while transcribing,
-/// and a red ring while a call is being recorded. Plain template image when idle, so it matches
-/// every other menu bar icon.
+/// Keep the red call and recording indicators. Last phrase has a distinct shape
+/// for each state so the menu bar is readable without relying on color alone.
 enum MenuBarIcon {
-    static func image(for phase: ParrotStore.Phase, onCall: Bool = false) -> NSImage {
-        let plain = phase == .idle && !onCall
+    static func image(for phase: ParrotStore.Phase, onCall: Bool = false, phrase: PhraseStatus? = nil) -> NSImage {
+        let status = phase == .idle && !onCall ? phrase : nil
+        let plain = phase == .idle && !onCall && status == nil
         let size = NSSize(width: 20, height: 18)
         let image = NSImage(size: size, flipped: false) { rect in
             let glyph = NSRect(x: 0, y: 1, width: 17, height: 16)
             drawParrot(in: glyph)
-            if !plain {
-                // Color the template glyph for this appearance, since the image can't be a template
-                // once it carries a red dot.
-                NSColor.labelColor.set()
-                glyph.fill(using: .sourceAtop)
-            }
+            guard !plain else { return true }
 
+            let tint = status == .listening(.quiet) ? nil : status?.color
+            (tint ?? NSColor.labelColor).setFill()
+            glyph.fill(using: .sourceAtop)
             let dot = NSRect(x: rect.maxX - 8, y: 0, width: 8, height: 8)
+            NSGraphicsContext.current?.compositingOperation = .clear
+            NSBezierPath(ovalIn: dot.insetBy(dx: -1.5, dy: -1.5)).fill()
+            NSGraphicsContext.current?.compositingOperation = .sourceOver
+
+            if let status {
+                drawStatus(status, in: dot)
+                return true
+            }
             switch phase {
             case .idle:
-                guard onCall else { break }
-                NSGraphicsContext.current?.compositingOperation = .clear
-                NSBezierPath(ovalIn: dot.insetBy(dx: -1.5, dy: -1.5)).fill()
-                NSGraphicsContext.current?.compositingOperation = .sourceOver
                 let ring = NSBezierPath(ovalIn: dot.insetBy(dx: 1, dy: 1))
                 ring.lineWidth = 2
                 NSColor.systemRed.setStroke()
                 ring.stroke()
             case .recording, .awaitingWords, .hearing:
-                // Cut a gap around the dot so it reads apart from the bird.
-                NSGraphicsContext.current?.compositingOperation = .clear
-                NSBezierPath(ovalIn: dot.insetBy(dx: -1.5, dy: -1.5)).fill()
-                NSGraphicsContext.current?.compositingOperation = .sourceOver
                 NSColor.systemRed.setFill()
                 NSBezierPath(ovalIn: dot).fill()
             case .transcribing:
-                NSGraphicsContext.current?.compositingOperation = .clear
-                NSBezierPath(ovalIn: dot.insetBy(dx: -1.5, dy: -1.5)).fill()
-                NSGraphicsContext.current?.compositingOperation = .sourceOver
                 let ring = NSBezierPath(ovalIn: dot.insetBy(dx: 1, dy: 1))
                 ring.lineWidth = 1.6
                 NSColor.labelColor.setStroke()
@@ -47,8 +42,38 @@ enum MenuBarIcon {
             return true
         }
         image.isTemplate = plain
-        image.accessibilityDescription = "Parrot"
+        image.accessibilityDescription = status.map { "Parrot, \($0.title)" } ?? "Parrot"
         return image
+    }
+
+    private static func drawStatus(_ status: PhraseStatus, in dot: NSRect) {
+        status.color.set()
+        switch status {
+        case .listening(.quiet), .listening(.ready):
+            NSBezierPath(ovalIn: dot).fill()
+        case .listening(.speaking):
+            for offset in [-3.0, 0, 3.0] {
+                let height: CGFloat = offset == 0 ? 8 : 4
+                let bar = NSRect(x: dot.midX + offset - 1, y: dot.midY - height / 2, width: 2, height: height)
+                NSBezierPath(roundedRect: bar, xRadius: 1, yRadius: 1).fill()
+            }
+        case .transcribing:
+            let ring = NSBezierPath(ovalIn: dot.insetBy(dx: 1, dy: 1))
+            ring.lineWidth = 2
+            ring.stroke()
+        case .pasted:
+            let check = NSBezierPath()
+            check.move(to: NSPoint(x: dot.minX + 1, y: dot.midY))
+            check.line(to: NSPoint(x: dot.minX + 3, y: dot.minY + 1.5))
+            check.line(to: NSPoint(x: dot.maxX - 1, y: dot.maxY - 1))
+            check.lineWidth = 2
+            check.lineJoinStyle = .round
+            check.lineCapStyle = .round
+            check.stroke()
+        case .noSpeech, .noWords, .failed, .blocked:
+            NSBezierPath(roundedRect: NSRect(x: dot.midX - 1.25, y: 3, width: 2.5, height: 5), xRadius: 1, yRadius: 1).fill()
+            NSBezierPath(ovalIn: NSRect(x: dot.midX - 1.2, y: 0, width: 2.4, height: 2.4)).fill()
+        }
     }
 
     /// The parrot from scripts/render-icon.swift, simplified: wings, body, beak, and tail as one

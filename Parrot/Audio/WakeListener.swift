@@ -27,7 +27,7 @@ final class WakeListener {
         let (stream, continuation) = AsyncStream.makeStream(of: [Float].self, bufferingPolicy: .bufferingNewest(400))
         loop = Task {
             do {
-                let session = try await MicSession.open(from: input, onLost: onFailure) { continuation.yield($0) }
+                let session = try await MicSession.open(from: input, onLost: onFailure) { samples, _ in continuation.yield(samples) }
                 // Stopped while the microphone opened.
                 guard !Task.isCancelled else {
                     session.stop()

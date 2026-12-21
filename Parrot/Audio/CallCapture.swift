@@ -17,7 +17,7 @@ final class CallCapture {
         streams = [theirStream, yourStream]
         do {
             system = try SystemAudio { theirStream.yield($0) }
-            mic = try MicSession(from: input, onLost: onFailure) { yourStream.yield($0) }
+            mic = try MicSession(from: input, onLost: onFailure) { samples, _ in yourStream.yield(samples) }
         } catch {
             stopAudio()
             throw error

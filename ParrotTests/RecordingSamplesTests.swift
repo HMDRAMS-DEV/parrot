@@ -22,6 +22,18 @@ struct RecordingSamplesTests {
         #expect(converted.contains { abs($0 - 0.25) < 0.01 })
     }
 
+    @Test @MainActor func timestampsReferToTheEndOfTheInputBuffer() throws {
+        let format = try #require(AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 1, interleaved: false))
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4_800))
+        buffer.frameLength = 4_800
+        buffer.floatChannelData?[0].update(repeating: 0, count: 4_800)
+        let collected = Recorder.Samples()
+        let converter = try Converter(from: format) { _, end in collected.append([Float(end)]) }
+        converter.convert(buffer, hostTime: AVAudioTime.hostTime(forSeconds: 42))
+        let captured = try #require(collected.snapshot().first)
+        #expect(abs(captured - 42.1) < 0.0001)
+    }
+
     /// Run with TEST_RUNNER_PARROT_MIC_CHECK=1, a selected USB mic and AirPods as the Mac default.
     @Test(.enabled(if: ProcessInfo.processInfo.environment["PARROT_MIC_CHECK"] == "1"))
     @MainActor func selectedMicrophoneStartsQuicklyAndDeliversSamples() async throws {

@@ -32,10 +32,23 @@ enum AudioInputs {
     }
 
     /// Points the engine's input at a device. Call before reading the input format or starting.
-    static func use(_ input: AudioInput, on engine: AVAudioEngine) {
-        guard let unit = engine.inputNode.audioUnit else { return }
+    static func use(_ input: AudioInput, on engine: AVAudioEngine) throws {
+        guard let unit = engine.inputNode.audioUnit, try AudioHardwareDevice(id: input.id).uid == input.uid else {
+            throw RecorderError.noMicrophone
+        }
         var device = input.id
-        AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &device, UInt32(MemoryLayout<AudioDeviceID>.size))
+        let size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &device, size)
+        // A failed selection can otherwise leave a background listener on the default mic.
+        guard uses(input, on: engine) else { throw RecorderError.noMicrophone }
+    }
+
+    static func uses(_ input: AudioInput, on engine: AVAudioEngine) -> Bool {
+        guard let unit = engine.inputNode.audioUnit else { return false }
+        var device = AudioDeviceID(0)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        return AudioUnitGetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &device, &size) == noErr
+            && device == input.id
     }
 
     /// Calls back on the main thread when a device is plugged in or removed.

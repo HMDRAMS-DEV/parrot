@@ -44,14 +44,14 @@ targets:
       path: Parrot/Info.plist
       properties:
         CFBundleDisplayName: Parrot
-        CFBundleShortVersionString: "0.1.10"
-        CFBundleVersion: "11"
+        CFBundleShortVersionString: "0.1.11"
+        CFBundleVersion: "12"
         SUFeedURL: https://parrot.ramihmd.com/appcast.xml
         SUPublicEDKey: qOxwZqP7ofp2K4TUTCMqAA5P8EF/sbNrcEubiWKNHTE=
         SUEnableAutomaticChecks: true
         LSUIElement: true
         LSApplicationCategoryType: public.app-category.productivity
-        NSMicrophoneUsageDescription: Parrot listens while you dictate, then turns your speech into text on this Mac.
+        NSMicrophoneUsageDescription: Parrot turns speech into text on this Mac. Wake word and Paste last phrase keep your chosen microphone on while enabled.
         NSAudioCaptureUsageDescription: Parrot records the other side of a call so it can write a transcript and summary on this Mac.
         NSCalendarsFullAccessUsageDescription: Parrot looks for calls on your calendar, so it can remind you two minutes before and take notes.
         NSSpeechRecognitionUsageDescription: Parrot can use Apple's on-device speech recognizer to turn your speech into text.
