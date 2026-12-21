@@ -28,6 +28,15 @@ struct MeetingTimingTests {
         Meeting(id: "a", title: "Standup", start: start, end: start.addingTimeInterval(1800), link: URL(string: "https://meet.google.com/abc-defg-hij")!)
     }
 
+    @Test func selectsLatestStartedMeetingOrNextUpcomingMeeting() {
+        let early = meeting()
+        let later = Meeting(id: "b", title: "Later", start: start.addingTimeInterval(60), end: start.addingTimeInterval(1860), link: early.link)
+        #expect(Meetings.currentMeeting(in: [early, later], now: start) == early)
+        #expect(Meetings.currentMeeting(in: [early, later], now: start.addingTimeInterval(90)) == later)
+        #expect(Meetings.currentMeeting(in: [early, later], now: start.addingTimeInterval(-30)) == early)
+        #expect(Meetings.currentMeeting(in: [early, later], now: start.addingTimeInterval(2000)) == nil)
+    }
+
     @Test func remindsFromTwoMinutesBeforeUntilTenAfter() {
         #expect(!Meetings.isDue(meeting(), now: start.addingTimeInterval(-121)))
         #expect(Meetings.isDue(meeting(), now: start.addingTimeInterval(-120)))

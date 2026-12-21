@@ -129,13 +129,19 @@ final class Meetings {
         guard !watched.isEmpty else { current = nil; return }
         let now = Date.now
         let predicate = events.predicateForEvents(withStart: now.addingTimeInterval(-6 * 3600), end: now.addingTimeInterval(5 * 60), calendars: watched)
-        let meetings = events.events(matching: predicate).compactMap(Self.meeting).filter { $0.end > now }.sorted { $0.start < $1.start }
+        let meetings = events.events(matching: predicate).compactMap(Self.meeting).sorted { $0.start < $1.start }
         // The latest one to have started, or else the next one.
-        current = meetings.last { $0.start <= now } ?? meetings.first
+        current = Self.currentMeeting(in: meetings, now: now)
         for meeting in meetings where Self.isDue(meeting, now: now) && !reminded.contains(meeting.id) {
             reminded.insert(meeting.id)
             remind(meeting)
         }
+    }
+
+    // Input is sorted by start. Date <= can resolve to a missing symbol on macOS 27.2.
+    nonisolated static func currentMeeting(in meetings: [Meeting], now: Date) -> Meeting? {
+        let active = meetings.filter { $0.end > now }
+        return active.last { $0.start.timeIntervalSince(now) <= 0 } ?? active.first
     }
 
     /// Remind from two minutes before until ten minutes after the start, in case the Mac was asleep
