@@ -7,6 +7,15 @@
     <language>en</language>
     <!-- releases -->
     <item>
+      <title>Parrot 0.1.11</title>
+      <pubDate>Mon, 21 Dec 2026 00:49:27 +0000</pubDate>
+      <sparkle:version>12</sparkle:version>
+      <sparkle:shortVersionString>0.1.11</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+      <description><![CDATA[<p>Adds Paste last phrase mode: Parrot listens locally in the background and lets you tap Option or double-click a text field to paste what you just said, with a 2-minute buffer, configurable pause limits, and fast icon updates.</p>]]></description>
+      <enclosure url="https://github.com/HMDRAMS-DEV/parrot/releases/download/v0.1.11/Parrot.dmg" type="application/octet-stream" sparkle:edSignature="hbh55y6kcMZRzX9sNVtCtMAncVAIugUctHkcOsJNb+K1zfK3nnUfHYFM/6C/sBiHbDHPfsYTb+r0rFVQepfyCg==" length="45441760"/>
+    </item>
+    <item>
       <title>Parrot 0.1.10</title>
       <pubDate>Sat, 19 Dec 2026 17:57:53 +0000</pubDate>
       <sparkle:version>11</sparkle:version>
