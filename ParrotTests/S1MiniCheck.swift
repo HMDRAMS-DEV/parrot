@@ -29,6 +29,38 @@ struct S1MiniCheck {
         }
         #expect(await Cleanup.guarded(examples[0], with: cleaner, vocabulary: []) == "I think the answer is 43.")
     }
+
+    /// Every length of dictation needs differently sized GPU buffers. MLX keeps them for reuse, so
+    /// without a cache limit a day of dictation grows Parrot to several GB.
+    @Test func memoryStaysFlatAcrossDictations() async throws {
+        let cleaner = S1MiniCleaner()
+        let words = "um so i was thinking we could uh ship the new build on friday and then see what people say about it before we plan the next one".split(separator: " ")
+        _ = try await cleaner.clean("warm up", vocabulary: [])
+        let start = Self.footprint()
+        var peak = start
+        let clock = ContinuousClock.now
+        for round in 0..<30 {
+            let count = 5 + (round * 37) % 300
+            let text = (0..<count).map { String(words[($0 + round) % words.count]) }.joined(separator: " ")
+            _ = try await cleaner.clean(text, vocabulary: [])
+            peak = max(peak, Self.footprint())
+            if round % 10 == 9 { print("S1-mini memory after \(round + 1): \(Self.footprint()) MB") }
+        }
+        print("S1-mini memory: start \(start) MB, peak \(peak) MB, 30 cleanups in \(ContinuousClock.now - clock)")
+        #expect(peak < 1_500, "S1-mini should stay near its 0.6 GB of weights")
+    }
+
+    /// The memory Activity Monitor shows for this process, in MB.
+    private static func footprint() -> Int {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        return result == KERN_SUCCESS ? Int(info.phys_footprint) / 1_048_576 : 0
+    }
 }
 
 struct S1MiniAcceptedPrefixTests {

@@ -17,6 +17,9 @@ actor S1MiniCleaner: Cleaner {
     private static let instructions = "You are a text normalizer for speech-to-text transcripts. The input begins with a control line specifying the styling, structure, and context settings; clean the transcript to match those settings and output only the cleaned text."
     private static let control = "[Styling: semi-formal] [Structure: prose] [Context: general]"
 
+    /// Freed GPU memory MLX may keep for reuse.
+    private static let cacheLimit = 128 * 1_048_576
+
     private var loading: Task<ModelContainer, any Error>?
 
     /// Whether picking it needs a download first.
@@ -28,6 +31,9 @@ actor S1MiniCleaner: Cleaner {
     /// download, 0 to 1, to the first caller only.
     func load(progress: @escaping @Sendable (Double) -> Void = { _ in }) async throws -> ModelContainer {
         let task = loading ?? Task {
+            // MLX keeps every freed buffer by default, and each length of dictation needs new
+            // sizes, so Parrot grew to several GB in a day.
+            Memory.cacheLimit = Self.cacheLimit
             let hub = HubClient(cache: HubCache(cacheDirectory: Self.folder))
             return try await loadModelContainer(from: HubDownloader(hub: hub), using: TokenizerLoader(), id: Self.repo) { progress($0.fractionCompleted) }
         }

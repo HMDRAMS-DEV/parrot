@@ -96,6 +96,9 @@ final class WakeListener {
                 if let start = speechStart, state.processedSamples - start > Int(longest) * rate {
                     onUtterance(Utterance(samples: Array(kept[max(0, start - keptStart)...]), startedAt: startedAt))
                     speechStart = state.processedSamples
+                    // Already handed over. Speech that never pauses would otherwise keep all of it.
+                    kept = []
+                    keptStart = state.processedSamples
                 }
                 // `kept` always ends at `state.processedSamples`. Between utterances, it only needs
                 // a second of lead-in for the detector's padding.
