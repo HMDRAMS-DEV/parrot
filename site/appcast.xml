@@ -7,6 +7,15 @@
     <language>en</language>
     <!-- releases -->
     <item>
+      <title>Parrot 0.1.12</title>
+      <pubDate>Tue, 22 Dec 2026 16:51:44 +0000</pubDate>
+      <sparkle:version>13</sparkle:version>
+      <sparkle:shortVersionString>0.1.12</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+      <description><![CDATA[<p>Parrot now uses far less memory. Text cleanup no longer builds up several GB over a day of dictation. Also fixes a crash when checking your calendar for meetings on macOS 27.2.</p>]]></description>
+      <enclosure url="https://github.com/HMDRAMS-DEV/parrot/releases/download/v0.1.12/Parrot.dmg" type="application/octet-stream" sparkle:edSignature="5IM8v0OMtpDEoJuGCXiQQRR2Em+y/HSADwlaRLyVUW6y2GWBZ58g9zpfuGabUyQjZYKDiAdm74KZtRLLloQBAA==" length="45441172"/>
+    </item>
+    <item>
       <title>Parrot 0.1.11</title>
       <pubDate>Mon, 21 Dec 2026 00:49:27 +0000</pubDate>
       <sparkle:version>12</sparkle:version>
